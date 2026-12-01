@@ -17,6 +17,21 @@ Android app for community contributions of Khowar words, sentences, speech, stor
 
 Release signing uses `KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD` and alias `upload`. Do not commit a release keystore. Debug builds use Android's generated debug keystore.
 
+## Continuous deployment
+
+Every pull request and push to `main` runs the Android checks and the Functions/rules emulator tests. On `main`, when both pass, the **Deploy Firebase backend** job deploys Functions, Firestore rules and indexes, and Storage rules together. The job is skipped until it is configured, so nothing deploys by accident.
+
+One-time setup:
+
+1. In Google Cloud console → IAM → Service accounts (same project as Firebase), create a deployer service account with these roles: Firebase Admin, Cloud Functions Admin, Cloud Run Admin, Service Account User, Artifact Registry Administrator. If a deploy fails on a permission, the log names the missing one.
+2. In GitHub → Settings → Secrets and variables → Actions:
+   - Variable `FIREBASE_PROJECT_ID`: the Firebase project ID. Deployment turns on when this is set.
+   - Secret `FIREBASE_SERVICE_ACCOUNT`: the service account's JSON key. If your organization blocks key creation, set the variables `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_SERVICE_ACCOUNT` for Workload Identity Federation instead, and leave this secret unset.
+   - Optional secret `GOOGLE_SERVICES_JSON`: the contents of `app/google-services.json`, so the `khowar-debug-apk` artifact connects to Firebase. Functions enforce App Check, so register the debug token the app logs on first launch (Firebase console → App Check → Manage debug tokens).
+3. First deploy: GitHub → Actions → Android CI → Run workflow on `main` with **force** checked. This sets up the container-image cleanup policy that the first deploy needs. After that, every merge to `main` deploys automatically. Use **force** again only when you intend to delete functions removed from the code.
+
+Deploys run in the `firebase-production` GitHub environment; add required reviewers there to approve each deploy. Functions run on Node.js 24 (Google decommissioned the Node.js 20 runtime on 2026-10-30).
+
 ## Data flow
 
 - Sign-in is handled by Firebase Authentication. Room user IDs are Firebase UIDs. Editing profile text does not authenticate, change an email address or change a role. Ordinary users only see navigation permitted by their trusted server role.
