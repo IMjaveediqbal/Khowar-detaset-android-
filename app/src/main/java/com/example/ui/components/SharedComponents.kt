@@ -85,7 +85,7 @@ fun AppNavigationBar(currentScreen: AppScreen, onNavigate: (AppScreen) -> Unit, 
             if (com.example.security.RbacPolicy.can(role, com.example.security.RbacPermission.VALIDATE_COMMUNITY)) add(Triple(AppScreen.VALIDATE, Strings.get("nav_validate", lang), Icons.Default.VerifiedUser))
             add(Triple(AppScreen.STATS, Strings.get("nav_stats", lang), Icons.Default.BarChart))
             if (com.example.security.RbacPolicy.can(role, com.example.security.RbacPermission.ACCESS_RESEARCH_HUB)) add(Triple(AppScreen.RESEARCH, Strings.get("nav_research", lang), Icons.Default.Code))
-            if (com.example.security.RbacPolicy.can(role, com.example.security.RbacPermission.MANAGE_USERS)) add(Triple(AppScreen.ADMIN, Strings.get("nav_admin", lang), Icons.Default.AdminPanelSettings))
+            if (com.example.security.RbacPolicy.canOpenAdminConsole(role)) add(Triple(AppScreen.ADMIN, if (com.example.security.RbacPolicy.can(role, com.example.security.RbacPermission.MANAGE_USERS)) Strings.get("nav_admin", lang) else "Moderation", if (com.example.security.RbacPolicy.can(role, com.example.security.RbacPermission.MANAGE_USERS)) Icons.Default.AdminPanelSettings else Icons.Default.Flag))
             add(Triple(AppScreen.PROFILE, "Profile", Icons.Default.Person))
         }
         items.forEach { (screen, label, icon) ->

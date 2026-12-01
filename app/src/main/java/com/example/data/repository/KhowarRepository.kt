@@ -114,7 +114,39 @@ class KhowarRepository(private val database: AppDatabase) {
     val datasetVersions = metadataDao.getDatasetVersions()
     val allAuditLogs = metadataDao.getAuditLogs()
     val allModerationReports = metadataDao.getModerationReports()
+    val pendingModerationReports = metadataDao.getPendingModerationReports()
     val allUsers = userDao.getAllUsers()
+
+    /**
+     * Drops cached governance data that [role] may not read, so a later account on this
+     * device (or a demoted one) never holds another session's account list, reports or audit log.
+     * A null role (signed out) clears all of it.
+     */
+    suspend fun pruneGovernanceCache(keepUserId: String?, role: UserRole?) = withContext(Dispatchers.IO) {
+        fun allowed(permission: Permission) = role != null && RbacPolicy.can(role, permission)
+        database.withTransaction {
+            if (!allowed(Permission.MANAGE_USERS)) userDao.deleteAllExcept(keepUserId.orEmpty())
+            if (!allowed(Permission.MANAGE_MODERATION)) metadataDao.deleteAllModerationReports()
+            if (!allowed(Permission.VIEW_AUDIT_LOGS)) metadataDao.deleteAllAuditLogs()
+            if (!allowed(Permission.EXPORT_RESEARCH_DATA)) metadataDao.deleteAllDatasetVersions()
+        }
+    }
+
+    suspend fun markReportsResolvedLocally(collection: String, recordId: String, notes: String) =
+        metadataDao.resolveLocalModerationReports(collection, recordId, notes)
+
+    /** Short local description of a reported record, or null when it is not cached on this device. */
+    suspend fun recordPreview(collection: String, recordId: String): String? = withContext(Dispatchers.IO) {
+        when (collection) {
+            "lexicon" -> lexiconDao.getById(recordId)?.let { "${it.khowarWord} — ${it.englishMeaning.ifBlank { it.urduMeaning }}" }
+            "sentences" -> sentenceDao.getById(recordId)?.let { "${it.khowarText} — ${it.englishTranslation}" }
+            "speech" -> speechDao.getById(recordId)?.let { "Recording (${it.durationSeconds.toInt()}s): ${it.transcriptKhowar}" }
+            "stories" -> storyDao.getById(recordId)?.let { "${it.title}: ${it.khowarText}" }
+            "knowledge" -> knowledgeDao.getById(recordId)?.let { "${it.title}: ${it.khowarContent}" }
+            "images" -> imageDao.getById(recordId)?.let { "${it.title} — ${it.khowarLabel}" }
+            else -> null
+        }?.trim()?.trimEnd('—', ' ')?.take(240)
+    }
 
     fun getApiKeysForUser(userId: String) = metadataDao.getApiKeysForUser(userId)
     fun getUserContributionsLexicon(userId: String) = lexiconDao.getByContributor(userId)

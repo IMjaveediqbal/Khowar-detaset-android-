@@ -2,7 +2,9 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
-    function role() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role : ''; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    // A provisioned account holds no role until its administrator-issued temporary password is replaced.
+    function role() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && profile().get('mustChangePassword', false) != true ? profile().role : ''; }
     function admin() { return role() in ['ADMIN','SUPER_ADMIN']; }
     function moderator() { return role() in ['MODERATOR','ADMIN','SUPER_ADMIN']; }
     function reviewer() { return role() in ['VALIDATOR','EXPERT','DATA_STEWARD','ADMIN','SUPER_ADMIN']; }

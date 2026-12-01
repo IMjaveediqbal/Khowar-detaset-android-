@@ -129,6 +129,7 @@ class KhowarViewModel(application: Application) : AndroidViewModel(application) 
     val datasetVersions = repository.datasetVersions.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allAuditLogs = repository.allAuditLogs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allUsers = repository.allUsers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val pendingModerationReports = repository.pendingModerationReports.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Contribution Screen State
     private val _contributeTab = MutableStateFlow(ContributeTab.WORD)
@@ -186,22 +187,26 @@ class KhowarViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun authenticateAdmin(email: String, password: String) {
+    fun authenticateAdmin(email: String, password: String, onFinished: () -> Unit = {}) {
         viewModelScope.launch(errorHandler) {
-            val auth = firebaseAuth ?: error("Firebase is not configured. Add google-services.json first.")
-            require(email.isNotBlank() && password.isNotEmpty()) { "Enter the administrator email and password." }
-            val account = auth.signInWithEmailAndPassword(email.trim().lowercase(), password).await().user
-                ?: error("Administrator sign-in failed.")
-            val (uid, roleName) = rbacRemoteService.getMyRbac().getOrThrow()
-            val role = runCatching { UserRole.valueOf(roleName) }.getOrDefault(UserRole.CONTRIBUTOR)
-            if (uid != account.uid || role !in setOf(UserRole.ADMIN, UserRole.SUPER_ADMIN)) {
-                auth.signOut()
-                repository.setCurrentUser(null)
-                error("This link is only for administrator accounts.")
+            try {
+                val auth = firebaseAuth ?: error("Firebase is not configured. Add google-services.json first.")
+                require(email.isNotBlank() && password.isNotEmpty()) { "Enter the administrator email and password." }
+                val account = auth.signInWithEmailAndPassword(email.trim().lowercase(), password).await().user
+                    ?: error("Administrator sign-in failed.")
+                val (uid, roleName) = rbacRemoteService.getMyRbac().getOrThrow()
+                val role = runCatching { UserRole.valueOf(roleName) }.getOrDefault(UserRole.CONTRIBUTOR)
+                if (uid != account.uid || role !in setOf(UserRole.ADMIN, UserRole.SUPER_ADMIN)) {
+                    auth.signOut()
+                    repository.setCurrentUser(null)
+                    error("This link is only for administrator accounts.")
+                }
+                loadTrustedUser(account, role)
+                _currentScreen.value = AppScreen.ADMIN
+                _statusMessage.value = "Administrator signed in successfully."
+            } finally {
+                onFinished()
             }
-            loadTrustedUser(account, role)
-            _currentScreen.value = AppScreen.ADMIN
-            _statusMessage.value = "Administrator signed in successfully."
         }
     }
     fun signOut() {
@@ -211,6 +216,8 @@ class KhowarViewModel(application: Application) : AndroidViewModel(application) 
         firebaseAuth?.signOut()
         repository.setCurrentUser(null)
         _currentScreen.value = AppScreen.PROFILE
+        // Role-scoped caches (account list, reports, audit log, releases) must not outlive the session.
+        viewModelScope.launch(errorHandler) { repository.pruneGovernanceCache(keepUserId = null, role = null) }
     }
     fun refreshTrustedRole() {
         viewModelScope.launch(errorHandler) {
@@ -242,6 +249,7 @@ class KhowarViewModel(application: Application) : AndroidViewModel(application) 
             role = role
         )
         database.userDao().insert(user)
+        repository.pruneGovernanceCache(keepUserId = uid, role = role)
         repository.setCurrentUser(user)
         DatasetSyncWorker.syncNow(getApplication())
     }
@@ -295,13 +303,11 @@ class KhowarViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** Assign a role through the trusted backend. The local Room role is only a cache. */
-    fun updateUserRole(userId: String, role: UserRole, reason: String = "Role assignment approved by administrator") {
+    fun updateUserRole(userId: String, role: UserRole, reason: String, onResult: (Result<Unit>) -> Unit = {}) {
         viewModelScope.launch(errorHandler) {
-            if (userId.isBlank()) {
-                _statusMessage.value = "Role update failed: target user is required."
-                return@launch
-            }
-            val res = rbacRemoteService.setUserRole(userId, role.name, reason)
+            val res = if (userId.isBlank()) Result.failure(IllegalArgumentException("Target user is required."))
+                else rbacRemoteService.setUserRole(userId, role.name, reason)
+            onResult(res)
             res.onSuccess {
                 DatasetSyncWorker.syncNow(getApplication())
                 val user = database.userDao().getById(userId)
@@ -311,13 +317,37 @@ class KhowarViewModel(application: Application) : AndroidViewModel(application) 
                         repository.setCurrentUser(user.copy(role = role))
                     }
                 }
-                _statusMessage.value = "Role change accepted by the server for $userId."
+                _statusMessage.value = "${user?.displayName ?: "User"} is now ${role.name}. Audit entry recorded."
                 if (currentUser.value?.id == userId) refreshTrustedRole()
-            }.onFailure {
-                _statusMessage.value = "Role update rejected: ${it.message}"
             }
         }
     }
+
+    fun provisionAdminAccount(email: String, temporaryPassword: String, displayName: String, region: String, onResult: (Result<String>) -> Unit) {
+        viewModelScope.launch(errorHandler) {
+            val res = rbacRemoteService.provisionManagedAccount(email, temporaryPassword, displayName, region)
+            onResult(res)
+            res.onSuccess { created ->
+                DatasetSyncWorker.syncNow(getApplication())
+                _statusMessage.value = "Admin account created for $created. Share the temporary password privately."
+            }
+        }
+    }
+
+    fun resolveModerationReports(collection: String, recordId: String, notes: String, removeRecord: Boolean, onResult: (Result<Unit>) -> Unit) {
+        viewModelScope.launch(errorHandler) {
+            val res = rbacRemoteService.resolveDatasetReports(collection, recordId, notes, removeRecord)
+            onResult(res)
+            res.onSuccess {
+                _statusMessage.value = if (removeRecord) "Record removed from the dataset and its reports closed."
+                    else "Reports resolved. The record can move through review stages again."
+                repository.markReportsResolvedLocally(collection, recordId, notes.trim())
+                DatasetSyncWorker.syncNow(getApplication())
+            }
+        }
+    }
+
+    suspend fun recordPreview(collection: String, recordId: String): String? = repository.recordPreview(collection, recordId)
 
     fun submitReport(recordType: String, recordId: String, category: String, description: String) {
         viewModelScope.launch(errorHandler) {
@@ -603,15 +633,13 @@ class KhowarViewModel(application: Application) : AndroidViewModel(application) 
         _exportText.value = null
     }
 
-    fun createDatasetRelease(version: String, name: String, desc: String, onSuccess: () -> Unit) {
+    fun createDatasetRelease(version: String, name: String, desc: String, onResult: (Result<Unit>) -> Unit) {
         viewModelScope.launch(errorHandler) {
-            val res = repository.createDatasetVersion(version, name, desc)
+            val res = repository.createDatasetVersion(version.trim(), name.trim(), desc.trim())
+            onResult(res)
             res.onSuccess {
+                _statusMessage.value = "Draft release ${version.trim()} created. It is not published."
                 DatasetSyncWorker.syncNow(getApplication())
-                _statusMessage.value = "Dataset release $version created as a draft."
-                onSuccess()
-            }.onFailure {
-                _statusMessage.value = "Release error: ${it.message}"
             }
         }
     }
