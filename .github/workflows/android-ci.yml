@@ -6,13 +6,19 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Pass --force to firebase deploy (first deploy: sets the image cleanup policy; also deletes functions no longer in the code)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: android-ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded pull-request runs are cancelled; main runs queue so a deploy is never cut off midway.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-test:
@@ -41,6 +47,19 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      # Optional: with the GOOGLE_SERVICES_JSON secret set, the uploaded APK connects to
+      # Firebase. Without it the app still builds and runs offline.
+      - name: Add Firebase configuration
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Firebase configuration added."
+          else
+            echo "GOOGLE_SERVICES_JSON is not set; building without Firebase."
+          fi
 
       # Use bash explicitly so the workflow does not depend on the executable
       # bit being preserved for gradlew by the checkout/filesystem layer.
@@ -79,10 +98,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: functions/package-lock.json
 
@@ -103,3 +122,59 @@ jobs:
       - name: Test Firebase rules and integration
         working-directory: functions
         run: npm run test:integration
+
+  # Continuous deployment of the backend. Runs on main only after every check above
+  # passes, and stays skipped until the FIREBASE_PROJECT_ID repository variable is set.
+  # Setup: README "Continuous deployment".
+  deploy-firebase:
+    name: Deploy Firebase backend
+    needs: [ build-and-test, functions-build ]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.FIREBASE_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    environment: firebase-production
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: firebase-deploy-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+
+      - name: Install Functions dependencies
+        working-directory: functions
+        run: npm ci
+
+      # Either a service-account key (FIREBASE_SERVICE_ACCOUNT secret) or keyless
+      # Workload Identity Federation (GCP_WORKLOAD_IDENTITY_PROVIDER + GCP_SERVICE_ACCOUNT variables).
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      # Functions, rules and indexes deploy together: the app depends on all of them.
+      # firebase.json's predeploy step compiles the Functions before upload.
+      - name: Deploy Functions, Firestore rules and indexes, Storage rules
+        env:
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          FORCE_FLAG: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '--force' || '' }}
+        run: >-
+          functions/node_modules/.bin/firebase deploy
+          --project "$FIREBASE_PROJECT_ID"
+          --only functions,firestore:rules,firestore:indexes,storage
+          --non-interactive
+          $FORCE_FLAG

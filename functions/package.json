@@ -2,7 +2,7 @@
   "name": "khowar-dataset-functions",
   "private": true,
   "engines": {
-    "node": "20"
+    "node": "24"
   },
   "main": "lib/entry.js",
   "scripts": {
