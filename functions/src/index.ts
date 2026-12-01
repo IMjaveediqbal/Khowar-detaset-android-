@@ -21,15 +21,27 @@ async function memberUid(request: { auth?: { uid: string } }): Promise<string> {
   if (account.disabled || !account.email) throw new HttpsError("permission-denied", "Sign in with a registered account to contribute.");
   return uid;
 }
-async function roleOf(uid: string): Promise<Role> {
+async function accountOf(uid: string): Promise<{ role: Role; passwordChangePending: boolean }> {
   const user = await auth.getUser(uid);
   if (user.disabled) throw new HttpsError("permission-denied", "Account disabled.");
   const doc = await db.collection("users").doc(uid).get();
   const role = doc.data()?.role ?? user.customClaims?.role ?? "CONTRIBUTOR";
-  return roles.includes(role) ? role : "CONTRIBUTOR";
+  return { role: roles.includes(role) ? role : "CONTRIBUTOR", passwordChangePending: doc.data()?.mustChangePassword === true };
+}
+async function roleOf(uid: string): Promise<Role> {
+  return (await accountOf(uid)).role;
+}
+/**
+ * Role for authorizing an operation. A provisioned account whose temporary password
+ * (known to the administrator who created it) has not yet been replaced holds no authority.
+ */
+async function activeRoleOf(uid: string): Promise<Role> {
+  const { role, passwordChangePending } = await accountOf(uid);
+  if (passwordChangePending) throw new HttpsError("failed-precondition", "Change your temporary password before using this account.");
+  return role;
 }
 async function requireRole(uid: string, allowed: Role[]) {
-  const role = await roleOf(uid);
+  const role = await activeRoleOf(uid);
   if (!allowed.includes(role)) throw new HttpsError("permission-denied", "Your role cannot perform this operation.");
   return role;
 }
@@ -41,7 +53,8 @@ function recordRef(data: any) {
 }
 export const getMyRbac = onCall(options, async request => {
   const uid = uidOf(request);
-  return { uid, role: await roleOf(uid) };
+  const { role, passwordChangePending } = await accountOf(uid);
+  return { uid, role, mustChangePassword: passwordChangePending };
 });
 export const saveProfile = onCall(options, async request => {
   const uid = uidOf(request);
@@ -129,7 +142,8 @@ export const listDataset = onCall(options, async request => {
   const uid = uidOf(request);
   const collection = String(request.data?.collection ?? '');
   if (!collections.includes(collection)) throw new HttpsError('invalid-argument', 'Invalid collection.');
-  const role = await roleOf(uid);
+  const account = await accountOf(uid);
+  const role: Role = account.passwordChangePending ? 'CONTRIBUTOR' : account.role;
   let query = db.collection(collection).orderBy(FieldPath.documentId()).limit(100);
   if (request.data?.export === true) {
     if (!researchers.includes(role)) throw new HttpsError('permission-denied', 'Research access required.');
@@ -167,7 +181,7 @@ export const reviewSubmission = onCall(options, async request => {
   return { ok: true };
 });
 export const transitionDataStage = onCall(options, async request => {
-  const uid = uidOf(request); const role = await roleOf(uid); const ref = recordRef(request.data);
+  const uid = uidOf(request); const role = await activeRoleOf(uid); const ref = recordRef(request.data);
   const next = String(request.data?.targetStage ?? '');
   const comments = String(request.data?.comments ?? '').trim();
   const confidence = Number(request.data?.confidenceScore ?? 0);
@@ -213,8 +227,9 @@ export const withdrawConsent = onCall(options, async request => {
 export const reportDataset = onCall(options, async request => {
   const uid=await memberUid(request); const ref=recordRef(request.data);
   const reason=String(request.data?.description??'').trim();
+  const category=String(request.data?.category??'').trim().slice(0,100);
   if(reason.length<5||reason.length>4000) throw new HttpsError('invalid-argument','Report requires 5–4000 characters.');
-  await db.runTransaction(async tx=>{const doc=await tx.get(ref);if(!doc.exists)throw new HttpsError('not-found','Record not found.');tx.update(ref,{moderationOpen:true,updatedAt:Date.now()});tx.set(db.collection('moderationReports').doc(),{reporterId:uid,collection:ref.parent.id,recordId:ref.id,reason,status:'PENDING',createdAt:Date.now()});});
+  await db.runTransaction(async tx=>{const doc=await tx.get(ref);if(!doc.exists)throw new HttpsError('not-found','Record not found.');tx.update(ref,{moderationOpen:true,updatedAt:Date.now()});tx.set(db.collection('moderationReports').doc(),{reporterId:uid,collection:ref.parent.id,recordId:ref.id,category,reason,status:'PENDING',createdAt:Date.now()});});
   return {ok:true};
 });
 export const addCommunityComment = onCall(options, async request => {
@@ -266,14 +281,21 @@ export const acceptCommunityAnswer = onCall(options,async request=>{
 });
 export const resolveDatasetReports = onCall(options,async request=>{
   const uid=uidOf(request);await requireRole(uid,['MODERATOR','ADMIN','SUPER_ADMIN']);const ref=recordRef(request.data);const notes=String(request.data?.notes??'').trim();
+  // KEEP closes the reports and lifts the hold. REMOVE also withdraws the record from the
+  // public and research dataset; clients that downloaded it receive a tombstone.
+  const outcome=String(request.data?.outcome??'KEEP');
   if(notes.length<5||notes.length>4000)throw new HttpsError('invalid-argument','Resolution notes required.');
+  if(!['KEEP','REMOVE'].includes(outcome))throw new HttpsError('invalid-argument','Outcome must be KEEP or REMOVE.');
   await db.runTransaction(async tx=>{
-    const record=await tx.get(ref);if(!record.exists)throw new HttpsError('not-found','Record not found.');
+    const record=await tx.get(ref);const data=record.data();if(!record.exists||!data)throw new HttpsError('not-found','Record not found.');
+    if(data.ownerUid===uid||data.contributorId===uid)throw new HttpsError('permission-denied','You cannot moderate your own record.');
     const reports=await tx.get(db.collection('moderationReports').where('collection','==',ref.parent.id).where('recordId','==',ref.id).where('status','==','PENDING').limit(400));
     if(reports.size===400)throw new HttpsError('resource-exhausted','Too many reports; process in an administrative batch.');
-    reports.docs.forEach(report=>tx.update(report.ref,{status:'RESOLVED',notes,resolvedBy:uid,resolvedAt:Date.now()}));
-    tx.update(ref,{moderationOpen:false,updatedAt:Date.now()});
-    tx.set(db.collection('auditLogs').doc(),{action:'RESOLVE_REPORTS',actorUid:uid,collection:ref.parent.id,recordId:ref.id,notes,createdAt:Date.now()});
-  });return {ok:true};
+    const now=Date.now();
+    reports.docs.forEach(report=>tx.update(report.ref,{status:'RESOLVED',outcome,notes,resolvedBy:uid,resolvedAt:now}));
+    if(outcome==='REMOVE')tx.update(ref,{moderationOpen:false,status:'REJECTED',publishedAt:null,wasPublic:data.status==='APPROVED'||data.wasPublic===true,removedByModeration:true,moderatedBy:uid,moderatedAt:now,updatedAt:now});
+    else tx.update(ref,{moderationOpen:false,updatedAt:now});
+    tx.set(db.collection('auditLogs').doc(),{action:'RESOLVE_REPORTS',actorUid:uid,collection:ref.parent.id,recordId:ref.id,outcome,previousStatus:data.status??null,notes,createdAt:now});
+  });return {ok:true,outcome};
 });
 export { provisionManagedAccount };

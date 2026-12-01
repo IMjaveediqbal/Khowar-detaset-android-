@@ -17,6 +17,7 @@ export const provisionManagedAccount = onCall(options, async request => {
   const actorProfile = await db.collection("users").doc(actorUid).get();
   const actorRole = (actorProfile.data()?.role ?? actorAccount.customClaims?.role ?? "CONTRIBUTOR") as Role;
   if (actorRole !== "ADMIN" && actorRole !== "SUPER_ADMIN") throw new HttpsError("permission-denied", "Only an administrator can provision project accounts.");
+  if (actorProfile.data()?.mustChangePassword === true) throw new HttpsError("failed-precondition", "Change your temporary password before using this account.");
 
   const email = String(request.data?.email ?? "").trim().toLowerCase();
   const password = String(request.data?.temporaryPassword ?? "");

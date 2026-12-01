@@ -36,4 +36,19 @@ object RbacPolicy {
     fun hasRole(role: UserRole?, vararg allowed: UserRole): Boolean = role != null && role in allowed
     fun isPrivileged(role: UserRole?): Boolean = hasRole(role, UserRole.VALIDATOR, UserRole.EXPERT, UserRole.RESEARCHER, UserRole.MODERATOR, UserRole.ADMIN, UserRole.SUPER_ADMIN)
     fun isAdministrative(role: UserRole?): Boolean = hasRole(role, UserRole.ADMIN, UserRole.SUPER_ADMIN)
+
+    /** Admins see the whole console; moderators see only its moderation queue. */
+    fun canOpenAdminConsole(role: UserRole?): Boolean =
+        can(role, RbacPermission.MANAGE_USERS) || can(role, RbacPermission.MODERATE_COMMUNITY)
+
+    /** Mirrors `canChangeRole` in functions/src/policy.ts so the UI only offers changes the server accepts. */
+    fun canChangeRole(actor: UserRole?, previous: UserRole, next: UserRole): Boolean {
+        if (previous == UserRole.SUPER_ADMIN || next == UserRole.VISITOR || next == UserRole.SUPER_ADMIN) return false
+        if (actor == UserRole.SUPER_ADMIN) return true
+        return actor == UserRole.ADMIN && previous != UserRole.ADMIN
+    }
+
+    /** Roles [actor] may give an account that currently holds [previous]; empty when it is protected. */
+    fun assignableRoles(actor: UserRole?, previous: UserRole): List<UserRole> =
+        UserRole.entries.filter { it != previous && canChangeRole(actor, previous, it) }
 }

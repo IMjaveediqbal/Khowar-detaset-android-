@@ -2,8 +2,12 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     function owns(uid) { return request.auth != null && request.auth.uid == uid; }
+    function reviewerProfile(profile) {
+      // A provisioned account holds no role until its temporary password is replaced.
+      return profile.role in ['VALIDATOR','EXPERT','RESEARCHER','DATA_STEWARD','ADMIN','SUPER_ADMIN'] && profile.get('mustChangePassword', false) != true;
+    }
     function reviewer() {
-      return request.auth != null && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role in ['VALIDATOR','EXPERT','RESEARCHER','DATA_STEWARD','ADMIN','SUPER_ADMIN'];
+      return request.auth != null && reviewerProfile(firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data);
     }
     match /{collection}/{uid}/{id} {
       function datasetExists() { return firestore.exists(/databases/(default)/documents/$(collection)/$(id)); }

@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.withTransaction
 import androidx.work.*
 import com.example.data.local.AppDatabase
 import com.google.firebase.FirebaseApp
@@ -78,11 +79,15 @@ class DatasetSyncWorker(context: Context, params: WorkerParameters): CoroutineWo
         return if (failed) Result.retry() else Result.success()
     }
     private suspend fun syncGovernance(db: AppDatabase, functions: FirebaseFunctions, uid: String) {
-        val role = (functions.getHttpsCallable("getMyRbac").call().await().data as Map<*, *>)["role"].toString()
+        val rbac = functions.getHttpsCallable("getMyRbac").call().await().data as Map<*, *>
+        // Provisioned accounts hold no governance access until the temporary password is replaced.
+        if (rbac["mustChangePassword"] == true) return
+        val role = rbac["role"].toString()
         val firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance()
+        if(role in listOf("EXPERT","DATA_STEWARD","AUDITOR","ADMIN","SUPER_ADMIN")) syncRecentAuditLogs(db, firestore, uid)
+        if(role in listOf("MODERATOR","ADMIN","SUPER_ADMIN")) syncPendingReports(db, firestore, uid)
         val names = mutableListOf<String>()
         if(role in listOf("ADMIN","SUPER_ADMIN")) names.add("users")
-        if(role in listOf("EXPERT","DATA_STEWARD","AUDITOR","ADMIN","SUPER_ADMIN")) names.add("auditLogs")
         if(role in listOf("EXPERT","DATA_STEWARD","RESEARCHER","ADMIN","SUPER_ADMIN")) names.add("dataset_versions")
         if(role in listOf("VALIDATOR","EXPERT","DATA_STEWARD","AUDITOR","ADMIN","SUPER_ADMIN")) names.add("validation_reviews")
         for(name in names) {
@@ -97,8 +102,7 @@ class DatasetSyncWorker(context: Context, params: WorkerParameters): CoroutineWo
                     fun str(key:String)=data[key]?.toString().orEmpty()
                     fun number(key:String)=(data[key] as? Number)?.toLong() ?: 0L
                     when(name) {
-                        "users" -> db.userDao().insert(com.example.data.model.User(id=doc.id,email=str("email"),displayName=str("displayName"),username=str("username"),region=str("region"),role=runCatching { com.example.data.model.UserRole.valueOf(str("role")) }.getOrDefault(com.example.data.model.UserRole.CONTRIBUTOR)))
-                        "auditLogs" -> db.metadataDao().insertAuditLog(com.example.data.model.AuditLog(id=doc.id,actorId=str("actorUid"),actorName=str("actorUid"),action=str("action"),entityType=str("collection"),entityId=str("recordId"),details=str("notes").ifEmpty { str("reason") },createdAt=number("createdAt")))
+                        "users" -> db.userDao().insert(com.example.data.model.User(id=doc.id,email=str("email"),displayName=str("displayName"),username=str("username"),region=str("region"),role=runCatching { com.example.data.model.UserRole.valueOf(str("role")) }.getOrDefault(com.example.data.model.UserRole.CONTRIBUTOR),createdAt=number("createdAt").takeIf { it > 0 } ?: number("updatedAt")))
                         "dataset_versions" -> db.metadataDao().insertDatasetVersion(com.example.data.model.DatasetVersion(id=doc.id,versionNumber=str("versionNumber"),releaseName=str("releaseName"),description=str("description"),recordCount=number("recordCount").toInt(),speechHours=0.0,status=str("status"),createdBy=str("createdBy"),createdAt=number("createdAt")))
                         "validation_reviews" -> db.validationDao().insertReview(com.example.data.model.ValidationReview(id=doc.id,recordType=str("collection"),recordId=str("recordId"),validatorId=str("validatorId"),validatorName=str("validatorId"),decision=str("decision"),comments=str("comments"),confidenceScore=number("confidenceScore").toInt(),createdAt=number("createdAt")))
                     }
@@ -107,7 +111,38 @@ class DatasetSyncWorker(context: Context, params: WorkerParameters): CoroutineWo
             } while(cursor != null)
         }
     }
+    /** The ledger shows the newest entries, so only those are fetched instead of the whole history. */
+    private suspend fun syncRecentAuditLogs(db: AppDatabase, firestore: com.google.firebase.firestore.FirebaseFirestore, uid: String) {
+        val page = firestore.collection("auditLogs")
+            .orderBy("createdAt", com.google.firebase.firestore.Query.Direction.DESCENDING)
+            .limit(AUDIT_LOG_WINDOW).get().await()
+        if(FirebaseAuth.getInstance().currentUser?.uid != uid) return
+        for(doc in page.documents) db.metadataDao().insertAuditLog(AuditLogMapper.fromFirestore(doc.id, doc.data.orEmpty()))
+    }
+    /** Mirrors the server's open reports; reports resolved elsewhere drop out of the local queue. */
+    private suspend fun syncPendingReports(db: AppDatabase, firestore: com.google.firebase.firestore.FirebaseFirestore, uid: String) {
+        val reports = mutableListOf<com.example.data.model.ModerationReport>()
+        var cursor: com.google.firebase.firestore.DocumentSnapshot? = null
+        do {
+            var query = firestore.collection("moderationReports").whereEqualTo("status", "PENDING")
+                .orderBy(com.google.firebase.firestore.FieldPath.documentId()).limit(100)
+            if(cursor != null) query = query.startAfter(cursor)
+            val page = query.get().await()
+            if(FirebaseAuth.getInstance().currentUser?.uid != uid) return
+            for(doc in page.documents) {
+                val data = doc.data.orEmpty()
+                fun str(key: String) = data[key]?.toString().orEmpty()
+                reports += com.example.data.model.ModerationReport(id=doc.id,reporterId=str("reporterId"),reporterName=str("reporterId"),recordType=str("collection"),recordId=str("recordId"),category=str("category"),description=str("reason"),status="PENDING",createdAt=(data["createdAt"] as? Number)?.toLong() ?: 0L)
+            }
+            cursor = if(page.size()==100) page.documents.last() else null
+        } while(cursor != null)
+        db.withTransaction {
+            db.metadataDao().deletePendingModerationReports()
+            db.metadataDao().insertModerationReports(reports)
+        }
+    }
     companion object {
+        private const val AUDIT_LOG_WINDOW = 100L
         val lock = Mutex()
         private val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
         fun schedule(context: Context) {

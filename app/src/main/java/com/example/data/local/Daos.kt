@@ -251,6 +251,9 @@ interface UserDao {
     @Query("SELECT * FROM users WHERE id = :id")
     suspend fun getById(id: String): User?
 
+    @Query("DELETE FROM users WHERE id != :keepId")
+    suspend fun deleteAllExcept(keepId: String)
+
     @Query("SELECT * FROM users WHERE email = :email LIMIT 1")
     suspend fun getUserByEmail(email: String): User?
 
@@ -361,8 +364,29 @@ interface MetadataDao {
     @Query("SELECT * FROM moderation_reports ORDER BY createdAt DESC")
     fun getModerationReports(): Flow<List<ModerationReport>>
 
+    @Query("SELECT * FROM moderation_reports WHERE status = 'PENDING' ORDER BY createdAt DESC")
+    fun getPendingModerationReports(): Flow<List<ModerationReport>>
+
+    @Query("DELETE FROM moderation_reports WHERE status = 'PENDING'")
+    suspend fun deletePendingModerationReports()
+
+    @Query("DELETE FROM moderation_reports")
+    suspend fun deleteAllModerationReports()
+
+    @Query("DELETE FROM audit_logs")
+    suspend fun deleteAllAuditLogs()
+
+    @Query("DELETE FROM dataset_versions")
+    suspend fun deleteAllDatasetVersions()
+
+    @Query("UPDATE moderation_reports SET status = 'RESOLVED', resolutionNotes = :notes WHERE recordType = :collection AND recordId = :recordId AND status = 'PENDING'")
+    suspend fun resolveLocalModerationReports(collection: String, recordId: String, notes: String)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertModerationReport(report: ModerationReport)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertModerationReports(reports: List<ModerationReport>)
 
     @Update
     suspend fun updateModerationReport(report: ModerationReport)
